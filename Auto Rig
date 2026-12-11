@@ -1,0 +1,368 @@
+bl_info = {
+    "name": "Авто-риг по маркерам",
+    "author": "Kaylax",
+    "version": (1, 0, 0),
+    "blender": (3, 6, 0),
+    "location": "3D Viewport > Sidebar (клавиша N) > Авто-риг",
+    "description": "Расставляете маркеры на модели, нажимаете кнопку и получаете риг с IK и контроллерами",
+    "category": "Rigging",
+}
+
+import math
+
+import bpy
+from mathutils import Vector
+
+PREFIX = "RigMarker_"
+SHAPES_COLLECTION = "RigShapes"
+MARKER_NAMES = ["Head", "Pelvis", "Shoulder.L", "Elbow.L", "Wrist.L", "Knee.L", "Ankle.L"]
+
+
+# ---------------------------------------------------------------- маркеры
+
+def _selected_mesh(context):
+    for obj in context.selected_objects:
+        if obj.type == 'MESH':
+            return obj
+    return None
+
+
+def _default_positions(mesh):
+    """Примерные позиции маркеров по размерам модели (T-поза, лицом к -Y)."""
+    if mesh:
+        corners = [mesh.matrix_world @ Vector(c) for c in mesh.bound_box]
+        xs = [c.x for c in corners]
+        ys = [c.y for c in corners]
+        zs = [c.z for c in corners]
+        height = max(zs) - min(zs)
+        cx = (min(xs) + max(xs)) / 2
+        cy = (min(ys) + max(ys)) / 2
+        z0 = min(zs)
+    else:
+        height, cx, cy, z0 = 1.8, 0.0, 0.0, 0.0
+
+    def p(dx, z):
+        return Vector((cx + dx * height, cy, z0 + z * height))
+
+    positions = {
+        "Head": p(0.0, 0.98),
+        "Pelvis": p(0.0, 0.52),
+        "Shoulder.L": p(0.12, 0.82),
+        "Elbow.L": p(0.28, 0.82),
+        "Wrist.L": p(0.43, 0.82),
+        "Knee.L": p(0.06, 0.28),
+        "Ankle.L": p(0.06, 0.05),
+    }
+    return positions, height
+
+
+def _remove_markers():
+    for obj in list(bpy.data.objects):
+        if obj.name.startswith(PREFIX):
+            bpy.data.objects.remove(obj, do_unlink=True)
+
+
+def _read_markers():
+    points = {}
+    for name in MARKER_NAMES:
+        obj = bpy.data.objects.get(PREFIX + name)
+        if obj is None:
+            raise KeyError(name)
+        points[name] = obj.matrix_world.translation.copy()
+    return points
+
+
+# ---------------------------------------------------------------- формы контроллеров
+
+def _make_shapes():
+    collection = bpy.data.collections.get(SHAPES_COLLECTION)
+    if collection is None:
+        collection = bpy.data.collections.new(SHAPES_COLLECTION)
+        bpy.context.scene.collection.children.link(collection)
+
+    segments = 24
+    circle_v = [
+        (math.cos(2 * math.pi * i / segments), 0.0, math.sin(2 * math.pi * i / segments))
+        for i in range(segments)
+    ]
+    circle_e = [(i, (i + 1) % segments) for i in range(segments)]
+
+    cube_v = [(x, y, z) for x in (-0.5, 0.5) for y in (0.0, 1.0) for z in (-0.5, 0.5)]
+    cube_e = [
+        (i, j)
+        for i in range(8)
+        for j in range(i + 1, 8)
+        if sum(a != b for a, b in zip(cube_v[i], cube_v[j])) == 1
+    ]
+
+    shapes = {}
+    for name, verts, edges in (("WGT_Circle", circle_v, circle_e), ("WGT_Cube", cube_v, cube_e)):
+        obj = bpy.data.objects.get(name)
+        if obj is None:
+            mesh = bpy.data.meshes.new(name)
+            mesh.from_pydata(verts, edges, [])
+            mesh.update()
+            obj = bpy.data.objects.new(name, mesh)
+            collection.objects.link(obj)
+            obj.hide_render = True
+            try:
+                obj.hide_set(True)
+            except Exception:
+                pass
+        shapes[name] = obj
+    return shapes
+
+
+# ---------------------------------------------------------------- построение рига
+
+def _build_armature(context, pts):
+    center_x = pts["Pelvis"].x
+    pelvis = pts["Pelvis"]
+    head_top = pts["Head"]
+    shoulder_l = pts["Shoulder.L"]
+    neck = Vector((center_x, shoulder_l.y, shoulder_l.z))
+
+    arm_data = bpy.data.armatures.new("Rig")
+    arm_obj = bpy.data.objects.new("Rig", arm_data)
+    context.collection.objects.link(arm_obj)
+    arm_obj.show_in_front = True
+
+    for obj in list(context.selected_objects):
+        obj.select_set(False)
+    context.view_layer.objects.active = arm_obj
+    arm_obj.select_set(True)
+
+    try:
+        bpy.ops.object.mode_set(mode='EDIT')
+        eb = arm_data.edit_bones
+
+        def add(name, head, tail, parent=None, connect=False, deform=True):
+            if (tail - head).length < 1e-5:
+                raise ValueError(f"Кость {name} получилась нулевой длины. Проверьте положение маркеров.")
+            bone = eb.new(name)
+            bone.head = head
+            bone.tail = tail
+            if parent:
+                bone.parent = eb[parent]
+                bone.use_connect = connect
+            bone.use_deform = deform
+            return bone
+
+        torso = neck - pelvis
+        p1 = pelvis + torso * 0.33
+        p2 = pelvis + torso * 0.66
+        n1 = neck + (head_top - neck) * 0.4
+
+        # Размер для корневого контроллера и ног
+        hip_probe = Vector((pts["Knee.L"].x, pelvis.y, pelvis.z))
+        leg_len = (hip_probe - pts["Knee.L"]).length + (pts["Knee.L"] - pts["Ankle.L"]).length
+        foot_len = 0.3 * leg_len
+        ankle_l = pts["Ankle.L"]
+        floor_z = ankle_l.z * 0.3
+        root_len = leg_len * 0.2
+
+        add("Root", Vector((center_x, pelvis.y, floor_z)),
+            Vector((center_x, pelvis.y, floor_z + root_len)), deform=False)
+        add("Hips", pelvis, p1, parent="Root")
+        add("Spine", p1, p2, parent="Hips", connect=True)
+        add("Chest", p2, neck, parent="Spine", connect=True)
+        add("Neck", neck, n1, parent="Chest", connect=True)
+        add("Head", n1, head_top, parent="Neck", connect=True)
+
+        for side in ("L", "R"):
+            def side_pt(name):
+                v = pts[name]
+                return v.copy() if side == "L" else Vector((2 * center_x - v.x, v.y, v.z))
+
+            shoulder = side_pt("Shoulder.L")
+            elbow = side_pt("Elbow.L")
+            wrist = side_pt("Wrist.L")
+            knee = side_pt("Knee.L")
+            ankle = side_pt("Ankle.L")
+
+            # Небольшой изгиб в локте и колене, чтобы IK знал, куда сгибать
+            arm_len = (elbow - shoulder).length + (wrist - elbow).length
+            elbow.y += arm_len * 0.02
+            knee.y -= leg_len * 0.02
+
+            hip = Vector((knee.x, pelvis.y, pelvis.z))
+            toe = Vector((ankle.x, ankle.y - foot_len, ankle.z * 0.3))
+
+            arm_dir = (wrist - elbow).normalized()
+            hand_len = 0.35 * (wrist - elbow).length
+            hand_tail = wrist + arm_dir * hand_len
+
+            add(f"Clavicle.{side}", neck, shoulder, parent="Chest")
+            add(f"UpperArm.{side}", shoulder, elbow, parent=f"Clavicle.{side}", connect=True)
+            add(f"Forearm.{side}", elbow, wrist, parent=f"UpperArm.{side}", connect=True)
+            add(f"Hand.{side}", wrist, hand_tail, parent=f"Forearm.{side}", connect=True)
+
+            add(f"Thigh.{side}", hip, knee, parent="Hips")
+            add(f"Shin.{side}", knee, ankle, parent=f"Thigh.{side}", connect=True)
+            add(f"Foot.{side}", ankle, toe, parent=f"Shin.{side}", connect=True)
+
+            # Контроллеры IK (та же ориентация, что у управляемых костей)
+            add(f"IK_Hand.{side}", wrist, hand_tail, parent="Root", deform=False)
+            add(f"IK_Foot.{side}", ankle, toe, parent="Root", deform=False)
+
+        bpy.ops.object.mode_set(mode='POSE')
+        shapes = _make_shapes()
+        pose = arm_obj.pose.bones
+
+        pose["Root"].custom_shape = shapes["WGT_Circle"]
+        pose["Root"].custom_shape_scale_xyz = (3.0, 3.0, 3.0)
+
+        for side in ("L", "R"):
+            # Руки
+            ik = pose[f"Forearm.{side}"].constraints.new('IK')
+            ik.target = arm_obj
+            ik.subtarget = f"IK_Hand.{side}"
+            ik.chain_count = 2
+
+            rot = pose[f"Hand.{side}"].constraints.new('COPY_ROTATION')
+            rot.target = arm_obj
+            rot.subtarget = f"IK_Hand.{side}"
+
+            # Ноги
+            ik = pose[f"Shin.{side}"].constraints.new('IK')
+            ik.target = arm_obj
+            ik.subtarget = f"IK_Foot.{side}"
+            ik.chain_count = 2
+
+            rot = pose[f"Foot.{side}"].constraints.new('COPY_ROTATION')
+            rot.target = arm_obj
+            rot.subtarget = f"IK_Foot.{side}"
+
+            pose[f"IK_Hand.{side}"].custom_shape = shapes["WGT_Cube"]
+            pose[f"IK_Hand.{side}"].custom_shape_scale_xyz = (0.8, 1.0, 0.5)
+            pose[f"IK_Foot.{side}"].custom_shape = shapes["WGT_Cube"]
+            pose[f"IK_Foot.{side}"].custom_shape_scale_xyz = (0.4, 1.0, 0.4)
+
+        bpy.ops.object.mode_set(mode='OBJECT')
+    except Exception:
+        try:
+            bpy.ops.object.mode_set(mode='OBJECT')
+        except Exception:
+            pass
+        bpy.data.objects.remove(arm_obj, do_unlink=True)
+        bpy.data.armatures.remove(arm_data)
+        raise
+
+    return arm_obj
+
+
+def _bind(context, mesh_obj, arm_obj):
+    for obj in list(context.selected_objects):
+        obj.select_set(False)
+    mesh_obj.select_set(True)
+    arm_obj.select_set(True)
+    context.view_layer.objects.active = arm_obj
+    bpy.ops.object.parent_set(type='ARMATURE_AUTO')
+
+
+# ---------------------------------------------------------------- операторы и панель
+
+class RIGMARK_OT_add_markers(bpy.types.Operator):
+    bl_idname = "rigmark.add_markers"
+    bl_label = "Добавить маркеры"
+    bl_description = "Создаёт пустышки для ключевых точек. Если выделена модель, подгоняет их по размеру"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        _remove_markers()
+        mesh = _selected_mesh(context)
+        positions, height = _default_positions(mesh)
+        for name, pos in positions.items():
+            empty = bpy.data.objects.new(PREFIX + name, None)
+            empty.empty_display_type = 'SPHERE'
+            empty.empty_display_size = 0.025 * height
+            empty.show_in_front = True
+            empty.location = pos
+            context.collection.objects.link(empty)
+        self.report({'INFO'}, "Маркеры добавлены. Расставьте их по модели (правая сторона зеркалится сама).")
+        return {'FINISHED'}
+
+
+class RIGMARK_OT_generate(bpy.types.Operator):
+    bl_idname = "rigmark.generate"
+    bl_label = "Сгенерировать риг"
+    bl_description = "Строит скелет с IK и контроллерами и привязывает выделенную модель"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        if context.object and context.object.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        mesh = _selected_mesh(context)
+
+        try:
+            pts = _read_markers()
+        except KeyError as e:
+            self.report({'ERROR'}, f"Не найден маркер {e}. Сначала нажмите «Добавить маркеры».")
+            return {'CANCELLED'}
+
+        try:
+            arm_obj = _build_armature(context, pts)
+        except ValueError as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+
+        message = "Риг создан."
+        if mesh:
+            try:
+                _bind(context, mesh, arm_obj)
+                message = "Риг создан, модель привязана с автоматическими весами."
+            except RuntimeError as e:
+                message = "Риг создан, но привязать модель не удалось: " + str(e).strip()
+        else:
+            message = "Риг создан. Модель не была выделена, поэтому привязка не выполнена."
+
+        _remove_markers()
+        self.report({'INFO'}, message)
+        return {'FINISHED'}
+
+
+class RIGMARK_PT_panel(bpy.types.Panel):
+    bl_label = "Авто-риг по маркерам"
+    bl_idname = "RIGMARK_PT_panel"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Авто-риг"
+
+    def draw(self, context):
+        layout = self.layout
+        col = layout.column(align=True)
+        col.label(text="1. Выделите модель")
+        col.label(text="2. Добавьте маркеры")
+        col.label(text="3. Расставьте их по модели")
+        col.label(text="4. Сгенерируйте риг")
+        layout.separator()
+        layout.operator("rigmark.add_markers", icon='EMPTY_AXIS')
+        row = layout.row()
+        row.scale_y = 1.4
+        row.operator("rigmark.generate", icon='ARMATURE_DATA')
+
+
+classes = (RIGMARK_OT_add_markers, RIGMARK_OT_generate, RIGMARK_PT_panel)
+
+
+def register():
+    for cls in classes:
+        bpy.utils.register_class(cls)
+
+
+def unregister():
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)
+
+
+if __name__ == "__main__":
+    # Позволяет запускать скрипт повторно из окна Scripting
+    for cls in classes:
+        existing = getattr(bpy.types, cls.__name__, None)
+        if existing is not None:
+            try:
+                bpy.utils.unregister_class(existing)
+            except Exception:
+                pass
+    register()
